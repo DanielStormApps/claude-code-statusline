@@ -1,12 +1,48 @@
 #!/bin/bash
+#
+# Claude Code statusline: directory, git branch, model, version, internet speed,
+# weather, context usage, and Swift Package Manager updates.
+#
+# Usage:
+#   statusline.sh                   Render the status line from Claude Code's JSON on stdin
+#   statusline.sh force-speedtest   Run a fresh speed test and refresh the cache
 
-# Python user bin path (where pip installs user packages)
+# printf "%.0f" rejects "93.45" under comma-decimal locales
+export LC_NUMERIC=C
+
+# Per-user cache dir, so other accounts on the Mac can't read or plant cache files
+CACHE_DIR="$HOME/.cache/claude-statusline"
+mkdir -p -m 700 "$CACHE_DIR" 2>/dev/null
+
+SPEEDTEST_CACHE="$CACHE_DIR/speedtest"
+SPEEDTEST_LOCK="$CACHE_DIR/speedtest.lock"
+
+# Where `pip3 install --user` puts scripts for Apple's /usr/bin/python3
 PYTHON_USER_BIN="$HOME/Library/Python/3.9/bin"
 
-# Helper function to find a working speedtest command.
-# Prefer invoking the module directly via a Python that can actually import it,
-# so a stale `#!/usr/bin/env python3` shebang can't pick a Python missing the
-# module (which silently fails and leaves the status line stuck on --Mbps).
+# Write stdin to a file atomically, so a concurrent render never reads a half-written cache
+write_cache() {
+    local tmp="$1.$$"
+    cat > "$tmp" && mv -f "$tmp" "$1"
+}
+
+# Format a number of seconds as "5m", "3h" or "2d"
+format_age() {
+    local seconds=$1
+    [[ $seconds -lt 0 ]] && seconds=$((-seconds))
+    if [[ $seconds -lt 3600 ]]; then
+        echo "$((seconds / 60))m"
+    elif [[ $seconds -lt 86400 ]]; then
+        echo "$((seconds / 3600))h"
+    else
+        echo "$((seconds / 86400))d"
+    fi
+}
+
+# Find a working speedtest command.
+# Prefer running the module through a Python that can import it, so a stale
+# `#!/usr/bin/env python3` shebang can't pick a Python without the module
+# (which fails silently and leaves the status line stuck on --Mbps).
 find_speedtest_cli() {
     local py
     for py in /usr/bin/python3 python3 /opt/homebrew/bin/python3; do
@@ -21,407 +57,213 @@ find_speedtest_cli() {
         echo "speedtest-cli"
     elif [[ -x "$PYTHON_USER_BIN/speedtest-cli" ]] && "$PYTHON_USER_BIN/speedtest-cli" --version >/dev/null 2>&1; then
         echo "$PYTHON_USER_BIN/speedtest-cli"
-    else
-        echo ""
     fi
 }
 
-# Check if this script is being called with "force-speedtest" argument
+# Install speedtest-cli into the user's Python site, falling back to Homebrew
+install_speedtest_cli() {
+    if command -v pip3 >/dev/null 2>&1; then
+        # --break-system-packages is needed on externally managed Pythons (PEP 668); --user keeps it out of the system site
+        pip3 install --user speedtest-cli || pip3 install --user --break-system-packages speedtest-cli
+    else
+        false
+    fi || {
+        command -v brew >/dev/null 2>&1 && brew install speedtest-cli
+    }
+}
+
+# Turn `speedtest --simple` output into "↓ 150Mbps ↑ 12Mbps", or print nothing
+format_speed() {
+    local download upload
+    download=$(echo "$1" | awk '/^Download:/{print $2}')
+    upload=$(echo "$1" | awk '/^Upload:/{print $2}')
+    [[ -n "$download" && -n "$upload" ]] || return 1
+    printf "↓ %.0fMbps ↑ %.0fMbps" "$download" "$upload"
+}
+
+# Take the speed test lock atomically. A lock older than 2 minutes is treated as stale.
+acquire_speedtest_lock() {
+    mkdir "$SPEEDTEST_LOCK" 2>/dev/null && return 0
+    local lock_age=$(( $(date +%s) - $(/usr/bin/stat -f %m "$SPEEDTEST_LOCK" 2>/dev/null || echo 0) ))
+    [[ $lock_age -lt 120 ]] && return 1
+    rm -rf "$SPEEDTEST_LOCK"
+    mkdir "$SPEEDTEST_LOCK" 2>/dev/null
+}
+
+# Identify the current network, so a cached speed is dropped after switching networks.
+# macOS no longer reveals the Wi-Fi SSID to scripts, so use the default route's
+# interface, gateway and gateway MAC (two home routers often share 192.168.0.1).
+get_network_id() {
+    local route_info interface gateway gateway_mac
+    route_info=$(route -n get default 2>/dev/null)
+    interface=$(echo "$route_info" | awk '/interface:/{print $2}')
+    gateway=$(echo "$route_info" | awk '/gateway:/{print $2}')
+    if [[ -z "$interface" ]]; then
+        echo "unknown"
+        return
+    fi
+    [[ -n "$gateway" ]] && gateway_mac=$(arp -n "$gateway" 2>/dev/null | awk '{print $4}')
+    echo "$interface:$gateway:$gateway_mac"
+}
+
 if [[ "$1" == "force-speedtest" ]]; then
-    # Manual speed test mode
-    cache_file="/tmp/.claude_speedtest_cache"
-    lock_file="/tmp/.claude_speedtest_lock"
-    
     echo "Running fresh speed test..."
     echo "This may take 30-60 seconds..."
-    
-    # Clear existing cache to force fresh test
-    rm -f "$cache_file" 2>/dev/null
-    
-    # Remove any stale lock
-    rm -f "$lock_file" 2>/dev/null
-    
-    # Check if speedtest-cli is available
-    SPEEDTEST_CMD=$(find_speedtest_cli)
-    if [[ -z "$SPEEDTEST_CMD" ]]; then
-        echo "Error: speedtest-cli not found. Installing..."
 
-        if command -v pip3 >/dev/null 2>&1; then
-            echo "Installing via pip3..."
-            pip3 install speedtest-cli || pip3 install --break-system-packages speedtest-cli
-        elif command -v brew >/dev/null 2>&1; then
-            echo "Installing via brew..."
-            brew install speedtest-cli
-        else
-            echo "Error: Neither pip3 nor brew found. Please install speedtest-cli manually:"
-            echo "  pip3 install speedtest-cli"
+    speedtest_cmd=$(find_speedtest_cli)
+    if [[ -z "$speedtest_cmd" ]]; then
+        echo "speedtest-cli not found. Installing..."
+        install_speedtest_cli
+        speedtest_cmd=$(find_speedtest_cli)
+        if [[ -z "$speedtest_cmd" ]]; then
+            echo "Error: could not install speedtest-cli. Install it manually:"
+            echo "  pip3 install --user speedtest-cli"
             echo "  # or"
             echo "  brew install speedtest-cli"
             exit 1
         fi
-
-        # Check if installation was successful
-        SPEEDTEST_CMD=$(find_speedtest_cli)
-        if [[ -z "$SPEEDTEST_CMD" ]]; then
-            echo "Error: Failed to install speedtest-cli"
-            exit 1
-        fi
     fi
-    
-    # Get current network for cache (reuse existing function)
-    source_get_network_id() {
-        local network_id=""
-        
-        # Try to get WiFi SSID using airport command
-        local ssid=$((/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport -I 2>/dev/null | grep " SSID" | awk '{print $2}') 2>/dev/null)
-        
-        # Fallback to networksetup if airport fails
-        if [[ -z "$ssid" ]]; then
-            ssid=$((networksetup -getairportnetwork en0 2>/dev/null | cut -d: -f2 | sed 's/^ *//') 2>/dev/null)
-        fi
-        
-        if [[ -n "$ssid" && "$ssid" != "You are not associated with an AirPort network." ]]; then
-            network_id="wifi:$ssid"
-        else
-            # For ethernet or other connections, use interface info
-            local interface_info=$(route get default 2>/dev/null | grep interface | awk '{print $2}' 2>/dev/null)
-            if [[ -n "$interface_info" ]]; then
-                network_id="interface:$interface_info"
-            else
-                network_id="unknown"
-            fi
-        fi
-        
-        echo "$network_id"
-    }
-    
-    current_network=$(source_get_network_id)
+
+    # Take over from any background test so the two don't compete for bandwidth
+    rm -rf "$SPEEDTEST_LOCK"
+    mkdir "$SPEEDTEST_LOCK" 2>/dev/null
+    current_network=$(get_network_id)
     current_time=$(date +%s)
-    
-    # Create lock file to prevent concurrent tests
-    touch "$lock_file"
-    
-    # Run speed test with detailed output
+
     echo ""
     echo "Testing internet speed..."
-    speedtest_result=$($SPEEDTEST_CMD --simple --timeout 60 2>&1)
+    # $speedtest_cmd is intentionally unquoted: it can be a multi-word command like "python3 -m speedtest"
+    speedtest_result=$($speedtest_cmd --simple --timeout 60 2>&1)
     speedtest_exit_code=$?
-    
-    # Remove lock file
-    rm -f "$lock_file"
-    
-    if [[ $speedtest_exit_code -eq 0 && -n "$speedtest_result" ]]; then
-        echo ""
-        echo "Speed test results:"
-        echo "===================="
-        echo "$speedtest_result"
-        
-        # Parse download and upload speeds for cache
-        download=$(echo "$speedtest_result" | grep "Download:" | awk '{print $2}' | sed 's/[^0-9.]//g')
-        upload=$(echo "$speedtest_result" | grep "Upload:" | awk '{print $2}' | sed 's/[^0-9.]//g')
-        
-        if [[ -n "$download" && -n "$upload" ]]; then
-            # Format speeds as integers for status line
-            down_int=$(printf "%.0f" "$download" 2>/dev/null || echo "0")
-            up_int=$(printf "%.0f" "$upload" 2>/dev/null || echo "0")
-            
-            speed_display="↓ ${down_int}Mbps ↑ ${up_int}Mbps"
-            
-            # Cache the result
-            {
-                echo "$current_time"
-                echo "$current_network"
-                echo "$speed_display"
-            } > "$cache_file"
-            
-            echo ""
-            echo "Results cached for status line display."
-            echo "Status line will show: $speed_display"
-        fi
-    else
+    rm -rf "$SPEEDTEST_LOCK"
+
+    if [[ $speedtest_exit_code -ne 0 || -z "$speedtest_result" ]]; then
         echo ""
         echo "Error: Speed test failed"
-        if [[ -n "$speedtest_result" ]]; then
-            echo "Error details: $speedtest_result"
-        fi
+        [[ -n "$speedtest_result" ]] && echo "Error details: $speedtest_result"
         exit 1
     fi
-    
+
+    echo ""
+    echo "Speed test results:"
+    echo "===================="
+    echo "$speedtest_result"
+
+    speed_display=$(format_speed "$speedtest_result")
+    echo ""
+    if [[ -n "$speed_display" ]]; then
+        printf '%s\n%s\n%s\n' "$current_time" "$current_network" "$speed_display" | write_cache "$SPEEDTEST_CACHE"
+        echo "Results cached for status line display."
+        echo "Status line will show: $speed_display"
+    else
+        echo "Warning: could not read download and upload speeds, so nothing was cached."
+    fi
     exit 0
 fi
 
-# Check if this script is being called with "speed-check" argument for natural language detection
-if [[ "$1" == "speed-check" ]]; then
-    # Get input either from second argument or stdin
-    user_input=""
-    if [[ $# -gt 1 ]]; then
-        shift  # Remove first argument
-        user_input="$*"
-    elif [[ ! -t 0 ]]; then
-        user_input=$(cat)
-    fi
-    
-    # If no input, just run the speed test
-    if [[ -z "$user_input" ]]; then
-        bash ~/.claude/statusline.sh force-speedtest
-        exit 0
-    fi
-    
-    # Convert to lowercase for pattern matching
-    user_input_lower=$(echo "$user_input" | tr '[:upper:]' '[:lower:]')
-    
-    # Keywords that trigger a speed test
-    speed_test_patterns=(
-        "run speed test"
-        "speed test"
-        "check speed"
-        "test internet speed"
-        "internet speed test"
-        "test my speed"
-        "check internet speed"
-        "run speedtest"
-        "speedtest please"
-        "test speed"
-        "speed check"
-        "check my speed"
-        "what's my speed"
-        "how fast is my internet"
-    )
-    
-    # Check if any pattern matches
-    for pattern in "${speed_test_patterns[@]}"; do
-        if [[ "$user_input_lower" == *"$pattern"* ]]; then
-            echo "Detected speed test request: '$user_input'"
-            bash ~/.claude/statusline.sh force-speedtest
-            exit 0
-        fi
-    done
-    
-    # No speed test pattern found
-    echo "No speed test pattern detected in: '$user_input'"
-    echo "Try phrases like 'run speed test', 'check my speed', or 'test internet speed'"
-    exit 1
-fi
-
-# Read JSON input from stdin for normal status line mode
 input=$(cat)
 
-# Extract data from JSON input
 model_id=$(echo "$input" | jq -r '.model.id')
 version=$(echo "$input" | jq -r '.version')
 current_dir=$(echo "$input" | jq -r '.workspace.current_dir')
 context_used_percentage=$(echo "$input" | jq -r '.context_window.used_percentage')
 
-# Get git branch name (skip locks to avoid delays)
 cd "$current_dir" 2>/dev/null
+# Empty on a detached HEAD, "no-git" outside a repo
 git_branch=$(git branch --show-current 2>/dev/null || echo "no-git")
 
-# Get current network identifier for cache invalidation
-get_network_id() {
-    local network_id=""
-    
-    # Try to get WiFi SSID using airport command
-    local ssid=$((/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport -I 2>/dev/null | grep " SSID" | awk '{print $2}') 2>/dev/null)
-    
-    # Fallback to networksetup if airport fails
-    if [[ -z "$ssid" ]]; then
-        ssid=$((networksetup -getairportnetwork en0 2>/dev/null | cut -d: -f2 | sed 's/^ *//') 2>/dev/null)
-    fi
-    
-    if [[ -n "$ssid" && "$ssid" != "You are not associated with an AirPort network." ]]; then
-        network_id="wifi:$ssid"
-    else
-        # For ethernet or other connections, use interface info
-        local interface_info=$(route get default 2>/dev/null | grep interface | awk '{print $2}' 2>/dev/null)
-        if [[ -n "$interface_info" ]]; then
-            network_id="interface:$interface_info"
-        else
-            network_id="unknown"
-        fi
-    fi
-    
-    echo "$network_id"
-}
-
-# Get actual internet speed using speedtest with caching
+# Internet speed from cache. A stale cache starts a speed test in the background.
 get_speed_test() {
-    local cache_file="/tmp/.claude_speedtest_cache"
-    local lock_file="/tmp/.claude_speedtest_lock"
-    local cache_max_age=3600  # 60 minutes in seconds
+    local cache_max_age=3600
+    local retry_after_failure=300
     local current_time=$(date +%s)
     local current_network=$(get_network_id)
-    local use_cache=false
-    
-    # Check if cache exists and is fresh
-    if [[ -f "$cache_file" ]]; then
-        local cache_timestamp=$(head -1 "$cache_file" 2>/dev/null)
-        local cached_network=$(sed -n '2p' "$cache_file" 2>/dev/null)
-        
-        if [[ -n "$cache_timestamp" && "$cache_timestamp" =~ ^[0-9]+$ ]]; then
-            local cache_age=$((current_time - cache_timestamp))
-            
-            # Use cache only if it's fresh AND network hasn't changed
-            if [[ $cache_age -lt $cache_max_age && "$cached_network" == "$current_network" ]]; then
-                use_cache=true
-            fi
-        fi
+    local cache_timestamp="" cached_network="" cached_result=""
+
+    if [[ -f "$SPEEDTEST_CACHE" ]]; then
+        { read -r cache_timestamp; read -r cached_network; read -r cached_result; } < "$SPEEDTEST_CACHE"
     fi
-    
-    # Use cached data if fresh
-    if [[ "$use_cache" == true ]]; then
-        # Read cached speed data (skip timestamp and network lines)
-        local cached_result=$(tail -n +3 "$cache_file" 2>/dev/null)
-        if [[ -n "$cached_result" ]]; then
-            printf " | %s" "$cached_result"
-            return
-        fi
+
+    local display="${cached_result:-↓ --Mbps ↑ --Mbps}"
+
+    # A failed test leaves an empty result, so a fresh cache can still hold no speed
+    if [[ "$cache_timestamp" =~ ^[0-9]+$ && $((current_time - cache_timestamp)) -lt $cache_max_age && "$cached_network" == "$current_network" ]]; then
+        printf " | %s" "$display"
+        return
     fi
-    
-    # Check if speedtest is running to avoid multiple concurrent tests
-    if [[ -f "$lock_file" ]]; then
-        local lock_age=$((current_time - $(stat -f %m "$lock_file" 2>/dev/null || echo "0")))
-        if [[ $lock_age -lt 120 ]]; then  # Lock timeout after 2 minutes
-            # Show cached result or placeholder if test is running
-            local cached_result=$(tail -n +3 "$cache_file" 2>/dev/null)
-            if [[ -n "$cached_result" ]]; then
-                printf " | %s (testing...)" "$cached_result"
-            else
-                printf " | ↓ --Mbps ↑ --Mbps (testing...)"
-            fi
-            return
-        else
-            # Remove stale lock
-            rm -f "$lock_file" 2>/dev/null
-        fi
+
+    if ! acquire_speedtest_lock; then
+        printf " | %s (testing...)" "$display"
+        return
     fi
-    
-    # Check if speedtest-cli is available
+
+    # Background jobs must not inherit this function's stdout. It is a $(...) pipe,
+    # and the status line would wait for the job to finish before rendering.
     local speedtest_cmd=$(find_speedtest_cli)
     if [[ -z "$speedtest_cmd" ]]; then
-        # Try to install speedtest-cli using pip3 or brew
-        if command -v pip3 >/dev/null 2>&1; then
-            # Run installation in background to not block status line
-            (
-                touch "$lock_file"
-                pip3 install speedtest-cli >/dev/null 2>&1 || pip3 install --break-system-packages speedtest-cli >/dev/null 2>&1
-                rm -f "$lock_file"
-            ) &
-        elif command -v brew >/dev/null 2>&1; then
-            # Run installation in background to not block status line
-            (
-                touch "$lock_file"
-                brew install speedtest-cli >/dev/null 2>&1
-                rm -f "$lock_file"
-            ) &
-        fi
+        (
+            install_speedtest_cli
+            rm -rf "$SPEEDTEST_LOCK"
+        ) >/dev/null 2>&1 </dev/null &
         printf " | ↓ --Mbps ↑ --Mbps (installing...)"
         return
     fi
-    
-    # Run speed test in background if cache is stale
-    if [[ "$use_cache" != true ]]; then
-        # Start background speed test
-        (
-            # Create lock file
-            touch "$lock_file"
-            
-            # Run speed test and parse results
-            local speedtest_result
-            speedtest_result=$($speedtest_cmd --simple --timeout 60 2>/dev/null)
-            
-            if [[ $? -eq 0 && -n "$speedtest_result" ]]; then
-                # Parse download and upload speeds
-                local download upload
-                download=$(echo "$speedtest_result" | grep "Download:" | awk '{print $2}' | sed 's/[^0-9.]//g')
-                upload=$(echo "$speedtest_result" | grep "Upload:" | awk '{print $2}' | sed 's/[^0-9.]//g')
-                
-                if [[ -n "$download" && -n "$upload" ]]; then
-                    # Format speeds as integers for cleaner display
-                    local down_int up_int
-                    down_int=$(printf "%.0f" "$download" 2>/dev/null || echo "0")
-                    up_int=$(printf "%.0f" "$upload" 2>/dev/null || echo "0")
-                    
-                    local speed_display="↓ ${down_int}Mbps ↑ ${up_int}Mbps"
-                    
-                    # Cache the result with network identifier
-                    {
-                        echo "$current_time"
-                        echo "$current_network"
-                        echo "$speed_display"
-                    } > "$cache_file"
-                fi
-            fi
-            
-            # Remove lock file
-            rm -f "$lock_file"
-        ) &
-    fi
-    
-    # Show cached result or placeholder while test runs
-    local cached_result=$(tail -n +3 "$cache_file" 2>/dev/null)
-    if [[ -n "$cached_result" ]]; then
-        printf " | %s" "$cached_result"
-    else
-        printf " | ↓ --Mbps ↑ --Mbps"
-    fi
+
+    (
+        local speed_display timestamp="$current_time"
+        # $speedtest_cmd is intentionally unquoted: it can be a multi-word command like "python3 -m speedtest"
+        speed_display=$(format_speed "$($speedtest_cmd --simple --timeout 60 2>/dev/null)")
+        if [[ -z "$speed_display" ]]; then
+            # Back-date the entry so a failed test is retried in 5 minutes, not on every render
+            timestamp=$((current_time - cache_max_age + retry_after_failure))
+        fi
+        printf '%s\n%s\n%s\n' "$timestamp" "$current_network" "$speed_display" | write_cache "$SPEEDTEST_CACHE"
+        rm -rf "$SPEEDTEST_LOCK"
+    ) >/dev/null 2>&1 </dev/null &
+
+    printf " | %s" "$display"
 }
 
-# Get context usage progress bar
+# Context window usage bar. Turns red and shows the percentage at 64% and above.
 get_context_progress_bar() {
     local used_percentage="$1"
-    local bar_char="█"
-    local empty_char="░"
     local bar=""
-    local color_start=""
-    local color_end="\033[0m"
+    local bar_width=20
 
-    # Handle missing or invalid percentage
     if [[ -z "$used_percentage" || "$used_percentage" == "null" ]]; then
         return
     fi
 
-    # Round to integer for display and calculations
     local percent_int=$(printf "%.0f" "$used_percentage" 2>/dev/null || echo "0")
 
-    # Set bar width and format based on threshold
-    local bar_width
-    local show_percentage=false
-    if [[ $percent_int -ge 64 ]]; then
-        bar_width=16
-        show_percentage=true
-        color_start="\033[31m"  # Red
-    else
-        bar_width=20
-    fi
+    # The shorter bar leaves room for the percentage
+    [[ $percent_int -ge 64 ]] && bar_width=16
 
-    # Calculate filled width
     local filled_width=$((percent_int * bar_width / 100))
-    local empty_width=$((bar_width - filled_width))
-
-    # Build the progress bar
-    for ((i=0; i<filled_width; i++)); do
-        bar+="$bar_char"
+    local i
+    for ((i=0; i<bar_width; i++)); do
+        if [[ $i -lt $filled_width ]]; then
+            bar+="█"
+        else
+            bar+="░"
+        fi
     done
-    for ((i=0; i<empty_width; i++)); do
-        bar+="$empty_char"
-    done
 
-    # Output the progress bar (with percentage only if >= 64%)
-    if [[ "$show_percentage" == true ]]; then
-        printf "\n%b[%s] %d%%%b" "$color_start" "$bar" "$percent_int" "$color_end"
+    if [[ $percent_int -ge 64 ]]; then
+        printf "\n\033[31m[%s] %d%%\033[0m" "$bar" "$percent_int"
     else
         printf "\n[%s]" "$bar"
     fi
 }
 
-# Get weather information with caching using Open-Meteo API
+# Current conditions and today's high/low from Open-Meteo, cached for 20 minutes
 get_weather() {
-    local cache_file="/tmp/.claude_weather_cache"
-    local cache_max_age=1200  # 20 minutes in seconds
+    local cache_file="$CACHE_DIR/weather"
+    local cache_max_age=1200
+    local retry_after_failure=120
     local current_time=$(date +%s)
-    local weather_json current_temp high_temp low_temp weather_code weather_text
-    local use_cache=false
-    
+    local weather_json=""
+
     # CUSTOMIZE: Set your location coordinates and timezone
     # Find coordinates at: https://www.latlong.net/
     # Default: San Francisco (Anthropic HQ) - Update these for your location
@@ -429,205 +271,134 @@ get_weather() {
     local longitude="-122.400833"
     local timezone="America/Los_Angeles"
 
-    # Create location identifier for cache invalidation
     local location_id="${latitude},${longitude}"
+    local cache_timestamp="" cached_location=""
 
-    # Check if cache exists and is fresh
     if [[ -f "$cache_file" ]]; then
-        local cache_timestamp=$(head -1 "$cache_file" 2>/dev/null)
-        local cached_location=$(sed -n '2p' "$cache_file" 2>/dev/null)
-        if [[ -n "$cache_timestamp" && "$cache_timestamp" =~ ^[0-9]+$ ]]; then
-            local cache_age=$((current_time - cache_timestamp))
-            # Use cache only if fresh AND location hasn't changed
-            if [[ $cache_age -lt $cache_max_age && "$cached_location" == "$location_id" ]]; then
-                use_cache=true
-            fi
-        fi
+        { read -r cache_timestamp; read -r cached_location; } < "$cache_file"
     fi
 
-    # Use cached data if fresh, otherwise fetch new data
-    if [[ "$use_cache" == true ]]; then
-        # Read cached weather data (skip timestamp and location lines)
+    if [[ "$cache_timestamp" =~ ^[0-9]+$ && $((current_time - cache_timestamp)) -lt $cache_max_age && "$cached_location" == "$location_id" ]]; then
         weather_json=$(tail -n +3 "$cache_file" 2>/dev/null)
     else
-        # Fetch fresh weather data from Open-Meteo API
-        # Get current conditions plus daily high/low
         local api_url="https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&temperature_unit=fahrenheit&timezone=${timezone}&forecast_days=1"
-        weather_json=$(curl -s -m 3 "$api_url" 2>/dev/null)
-        
-        # Cache the data if we got a valid response
-        if [[ -n "$weather_json" && "$weather_json" != *"error"* ]]; then
-            # Store timestamp, location, and weather data in cache file
-            {
-                echo "$current_time"
-                echo "$location_id"
-                echo "$weather_json"
-            } > "$cache_file"
+        weather_json=$(curl -s --connect-timeout 2 -m 3 "$api_url" 2>/dev/null)
+
+        local timestamp="$current_time"
+        # Captive portals and API errors return a body without a temperature
+        if ! echo "$weather_json" | jq -e '.current.temperature_2m != null' >/dev/null 2>&1; then
+            weather_json=""
+            # Back-date the entry so an offline fetch is retried in 2 minutes, not on every render
+            timestamp=$((current_time - cache_max_age + retry_after_failure))
         fi
+        printf '%s\n%s\n%s\n' "$timestamp" "$location_id" "$weather_json" | write_cache "$cache_file"
     fi
-    
-    # Process weather data (whether from cache or fresh fetch)
-    if [[ -n "$weather_json" && "$weather_json" != *"error"* ]]; then
-        # Extract data using jq
-        current_temp=$(echo "$weather_json" | jq -r '.current.temperature_2m' 2>/dev/null)
-        weather_code=$(echo "$weather_json" | jq -r '.current.weather_code' 2>/dev/null)
-        high_temp=$(echo "$weather_json" | jq -r '.daily.temperature_2m_max[0]' 2>/dev/null)
-        low_temp=$(echo "$weather_json" | jq -r '.daily.temperature_2m_min[0]' 2>/dev/null)
-        
-        # Check if we got valid data
-        if [[ -n "$current_temp" && -n "$weather_code" && -n "$high_temp" && -n "$low_temp" && \
-              "$current_temp" != "null" && "$weather_code" != "null" && "$high_temp" != "null" && "$low_temp" != "null" ]]; then
-            
-            # Map weather codes to text descriptions
-            case "$weather_code" in
-                0) weather_text="sunny" ;;
-                1|2) weather_text="partly-cloudy" ;;
-                3) weather_text="cloudy" ;;
-                45|48) weather_text="fog" ;;
-            
-                # drizzle (includes freezing drizzle 56/57)
-                51|53|55|56|57) weather_text="drizzle" ;;
-            
-                # freezing rain (not drizzle)
-                66|67) weather_text="freezing-rain" ;;
-            
-                # rain (non-freezing)
-                61|63|65|80|81|82) weather_text="rain" ;;
-            
-                # keep other groups
-                71|73|75|77|85|86) weather_text="snow" ;;
-                95|96|99) weather_text="thunderstorm" ;;
-                *) weather_text="fair" ;;
-            esac
-            
-            # Round temperatures to integers for display
-            current_temp_int=$(printf "%.0f" "$current_temp" 2>/dev/null || echo "$current_temp")
-            high_temp_int=$(printf "%.0f" "$high_temp" 2>/dev/null || echo "$high_temp")
-            low_temp_int=$(printf "%.0f" "$low_temp" 2>/dev/null || echo "$low_temp")
-            
-            # Format: [condition] [temp]°F ([high]°F/[low]°F)
-            printf " | %s %s°F (%s°F/%s°F)" "$weather_text" "$current_temp_int" "$high_temp_int" "$low_temp_int"
-        else
-            # Fallback if JSON parsing fails
-            printf " | weather --"
-        fi
-    else
-        # Fallback if weather service is unavailable
+
+    local current_temp weather_code high_temp low_temp weather_text
+    read -r current_temp weather_code high_temp low_temp < <(echo "$weather_json" | jq -r '[.current.temperature_2m, .current.weather_code, .daily.temperature_2m_max[0], .daily.temperature_2m_min[0]] | map(. // "null") | @tsv' 2>/dev/null)
+
+    if [[ -z "$current_temp" || "$current_temp" == "null" || "$weather_code" == "null" || "$high_temp" == "null" || "$low_temp" == "null" ]]; then
         printf " | weather --"
+        return
+    fi
+
+    # WMO weather interpretation codes
+    case "$weather_code" in
+        0) weather_text="sunny" ;;
+        1|2) weather_text="partly-cloudy" ;;
+        3) weather_text="cloudy" ;;
+        45|48) weather_text="fog" ;;
+        51|53|55|56|57) weather_text="drizzle" ;;
+        66|67) weather_text="freezing-rain" ;;
+        61|63|65|80|81|82) weather_text="rain" ;;
+        71|73|75|77|85|86) weather_text="snow" ;;
+        95|96|99) weather_text="thunderstorm" ;;
+        *) weather_text="fair" ;;
+    esac
+
+    printf " | %s %.0f°F (%.0f°F/%.0f°F)" "$weather_text" "$current_temp" "$high_temp" "$low_temp"
+}
+
+# GET a GitHub API URL with response headers. The token goes through curl's
+# stdin config, so it never shows up in `ps`.
+github_get() {
+    if [[ -n "$github_token" ]]; then
+        printf 'header = "Authorization: Bearer %s"\n' "$github_token" | curl -K - -s -i --connect-timeout 2 -m 5 "$1" 2>/dev/null
+    else
+        curl -s -i --connect-timeout 2 -m 5 "$1" 2>/dev/null
     fi
 }
 
-# Check for SPM package updates
+# Print the epoch to wait until if the response is a GitHub rate limit
+github_rate_limit_reset() {
+    local response="$1" status reset
+    status=$(echo "$response" | head -1 | awk '{print $2}')
+    if [[ "$status" != "429" ]] && ! [[ "$status" == "403" && "$response" == *"rate limit"* ]]; then
+        return 1
+    fi
+    reset=$(echo "$response" | tr -d '\r' | awk 'tolower($1) == "x-ratelimit-reset:" {print $2}')
+    [[ "$reset" =~ ^[0-9]+$ ]] || reset=$(( $(date +%s) + 900 ))
+    echo "$reset"
+}
+
+# Swift package updates for the current Xcode project, cached for 4 hours per project
 check_spm_updates() {
-    local cache_file="/tmp/.claude_spm_cache"
-    local session_marker="/tmp/.claude_session_marker"
-    local cache_max_age=14400  # 4 hours in seconds
+    local cache_max_age=14400
+    local backoff_file="$CACHE_DIR/spm.backoff"
     local current_time=$(date +%s)
     local project_pbxproj=""
-    local use_cache=false
-    
-    # Check if this is a new Claude Code session
-    local is_new_session=false
-    if [[ ! -f "$session_marker" ]]; then
-        is_new_session=true
-        # Create session marker with current time
-        echo "$current_time" > "$session_marker"
-    else
-        # Check if session marker is stale (older than 4 hours - matches cache TTL)
-        local session_start=$(cat "$session_marker" 2>/dev/null || echo "0")
-        # Validate session_start is numeric before arithmetic (guards against corrupted cache)
-        if [[ "$session_start" =~ ^[0-9]+$ ]]; then
-            local session_age=$((current_time - session_start))
-            if [[ $session_age -gt 14400 ]]; then
-                is_new_session=true
-                # Update session marker
-                echo "$current_time" > "$session_marker"
-            fi
-        else
-            # Session marker is corrupted, treat as new session
-            is_new_session=true
-            echo "$current_time" > "$session_marker"
-        fi
-    fi
-    
+
     # CUSTOMIZE: Set your primary Xcode project path (optional)
-    # If set, this project will be checked first for SPM updates
+    # If set, this project is always checked, whatever the current directory
     # Example: "/Users/yourname/Projects/your-app/YourApp.xcodeproj/project.pbxproj"
     local primary_project=""
 
-    # Find .xcodeproj - check primary project first, then current/parent directories
-    local search_dir="$(pwd)"
-
-    # First check primary project if configured
     if [[ -n "$primary_project" && -f "$primary_project" ]]; then
         project_pbxproj="$primary_project"
     else
-        # Fall back to searching current and parent directories
-        local max_depth=5
-        local depth=0
-
-        while [[ $depth -lt $max_depth && "$search_dir" != "/" ]]; do
-            if [[ -d "$search_dir" ]]; then
-                # Check current directory for any .xcodeproj
-                local xcodeproj=$(find "$search_dir" -maxdepth 1 -name "*.xcodeproj" -type d 2>/dev/null | head -1)
-                if [[ -n "$xcodeproj" ]]; then
+        # Search the current directory and up to 4 parents
+        local search_dir="$(pwd)"
+        local depth=0 xcodeproj
+        while [[ $depth -lt 5 && -n "$search_dir" ]]; do
+            for xcodeproj in "$search_dir"/*.xcodeproj; do
+                if [[ -d "$xcodeproj" ]]; then
                     project_pbxproj="$xcodeproj/project.pbxproj"
-                    break
+                    break 2
                 fi
-            fi
-            search_dir=$(dirname "$search_dir")
-            ((depth++))
+            done
+            search_dir="${search_dir%/*}"
+            depth=$((depth + 1))
         done
     fi
-    
-    # Exit early if no .xcodeproj found
-    [[ ! -f "$project_pbxproj" ]] && return
-    
-    local project_mod_time=$(stat -f %m "$project_pbxproj" 2>/dev/null || echo "0")
 
-    # Check if cache exists and is fresh
+    [[ -f "$project_pbxproj" ]] || return
+
+    local cache_file="$CACHE_DIR/spm-$(printf %s "$project_pbxproj" | cksum | cut -d' ' -f1)"
+    local project_mod_time=$(/usr/bin/stat -f %m "$project_pbxproj" 2>/dev/null || echo "0")
+    local cache_timestamp="" cached_mod_time="" cached_updates=""
+
     if [[ -f "$cache_file" ]]; then
-        local cache_timestamp=$(head -1 "$cache_file" 2>/dev/null)
-        local cached_mod_time=$(sed -n '2p' "$cache_file" 2>/dev/null)
-        
-        if [[ -n "$cache_timestamp" && "$cache_timestamp" =~ ^[0-9]+$ && 
-              -n "$cached_mod_time" && "$cached_mod_time" =~ ^[0-9]+$ ]]; then
-            local cache_age=$((current_time - cache_timestamp))
-            
-            # Use cache if fresh and project hasn't been modified (unless it's a new session)
-            if [[ $cache_age -lt $cache_max_age && "$cached_mod_time" == "$project_mod_time" ]]; then
-                use_cache=true
-            fi
-        fi
+        { read -r cache_timestamp; read -r cached_mod_time; } < "$cache_file"
+        cached_updates=$(tail -n +3 "$cache_file" 2>/dev/null)
     fi
-    
-    # Use cached data if available
-    if [[ "$use_cache" == true ]]; then
-        local cached_updates=$(tail -n +3 "$cache_file" 2>/dev/null)
-        if [[ -n "$cached_updates" ]]; then
-            # Get cache timestamp and format it
-            local cache_timestamp=$(head -1 "$cache_file" 2>/dev/null)
-            local time_diff=$((current_time - cache_timestamp))
-            # Use absolute value to avoid negative times
-            [[ $time_diff -lt 0 ]] && time_diff=$((-time_diff))
-            local last_checked=""
+    [[ "$cache_timestamp" =~ ^[0-9]+$ ]] || cache_timestamp=""
 
-            if [[ $time_diff -lt 3600 ]]; then
-                last_checked=" (checked $((time_diff / 60))m ago)"
-            elif [[ $time_diff -lt 86400 ]]; then
-                last_checked=" (checked $((time_diff / 3600))h ago)"
-            else
-                last_checked=" (checked $((time_diff / 86400))d ago)"
-            fi
-            
-            # Display cached results with timestamp
-            printf "\n%b\033[90m%s\033[0m" "$cached_updates" "$last_checked"
-        fi
+    if [[ -n "$cache_timestamp" && $((current_time - cache_timestamp)) -lt $cache_max_age && "$cached_mod_time" == "$project_mod_time" ]]; then
+        [[ -n "$cached_updates" ]] && printf "\n%b\033[90m (checked %s ago)\033[0m" "$cached_updates" "$(format_age $((current_time - cache_timestamp)))"
         return
     fi
-    
-    # Parse project.pbxproj for SPM packages
-    local smp_packages=$(awk '
+
+    # While rate limited or offline, keep showing the last result without touching the network
+    local backoff_until=$(cat "$backoff_file" 2>/dev/null)
+    if [[ "$backoff_until" =~ ^[0-9]+$ && $current_time -lt $backoff_until ]]; then
+        [[ -n "$cached_updates" && -n "$cache_timestamp" ]] && printf "\n%b\033[90m (cached %s ago, offline or rate limited)\033[0m" "$cached_updates" "$(format_age $((current_time - cache_timestamp)))"
+        return
+    fi
+
+    # Read each GitHub package's URL and version requirement from the pbxproj.
+    # Relies on Xcode writing repositoryURL before the requirement block and closing
+    # each package with `};`. Branch and revision requirements have no version and are skipped.
+    local spm_packages=$(awk '
         /XCRemoteSwiftPackageReference/ {
             in_package = 1
             url = ""
@@ -639,13 +410,11 @@ check_spm_updates() {
             url = $0
         }
         in_package && (/version = / || /minimumVersion = /) {
-            # Handle both quoted and unquoted versions
             if (/version = /) {
                 gsub(/.*version = /, "")
-            } else if (/minimumVersion = /) {
+            } else {
                 gsub(/.*minimumVersion = /, "")
             }
-            # Remove quotes if present, then remove semicolon and any trailing content
             gsub(/"/, "")
             gsub(/;.*/, "")
             version = $0
@@ -657,77 +426,61 @@ check_spm_updates() {
             in_package = 0
         }
     ' "$project_pbxproj" 2>/dev/null)
-    
-    # Exit if no packages found
-    [[ -z "$smp_packages" ]] && return
-    
+
+    [[ -z "$spm_packages" ]] && return
+
     local updates_found=""
-    local update_count=0
-    local rate_limited=false
+    local network_failed=false
 
-    # Read GitHub token for authenticated requests (5000/hour vs 60/hour)
+    # Read by github_get. A token raises the API limit from 60 to 5,000 requests per hour.
     local github_token=""
-    local auth_header=""
-    if [[ -f "$HOME/.config/github/token" ]]; then
-        github_token=$(cat "$HOME/.config/github/token" 2>/dev/null | tr -d '[:space:]')
-        if [[ -n "$github_token" ]]; then
-            auth_header="Authorization: Bearer $github_token"
-        fi
-    fi
+    [[ -f "$HOME/.config/github/token" ]] && github_token=$(tr -d '[:space:]' < "$HOME/.config/github/token" 2>/dev/null)
 
-    # Check each package for updates
+    local line repo_url current_version package_name github_path api_response latest_version reset
     while read -r line; do
-        repo_url=$(echo "$line" | cut -d'|' -f1)
-        current_version=$(echo "$line" | cut -d'|' -f2)
+        repo_url="${line%%|*}"
+        current_version="${line#*|}"
+        current_version="${current_version#v}"
         [[ -z "$repo_url" || -z "$current_version" ]] && continue
 
-        # Extract package name
-        local package_name=$(basename "$repo_url" .git)
+        package_name=$(basename "$repo_url" .git)
 
-        # Extract owner/repo from GitHub URL (handles both HTTPS and SSH)
-        local github_path=$(echo "$repo_url" | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||')
-        [[ ! "$github_path" =~ ^[^/]+/[^/]+$ ]] && continue
+        # owner/repo from an HTTPS or SSH GitHub URL
+        github_path=$(echo "$repo_url" | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||')
+        [[ "$github_path" =~ ^[^/]+/[^/]+$ ]] || continue
 
-        # Try GitHub Releases first; /tags is sorted lexicographically by GitHub,
-        # so for repos with v8/v9/v10+ tags the first page can omit the actual latest.
-        local api_response
-        if [[ -n "$auth_header" ]]; then
-            api_response=$(curl -s -i -m 5 -H "$auth_header" "https://api.github.com/repos/$github_path/releases/latest" 2>/dev/null)
-        else
-            api_response=$(curl -s -i -m 5 "https://api.github.com/repos/$github_path/releases/latest" 2>/dev/null)
+        # Try GitHub Releases first. /tags sorts lexicographically, so for repos
+        # with v8/v9/v10+ tags the first page can miss the actual latest.
+        latest_version=""
+        api_response=$(github_get "https://api.github.com/repos/$github_path/releases/latest")
+        if reset=$(github_rate_limit_reset "$api_response"); then
+            echo "$reset" > "$backoff_file"
+            network_failed=true
+            break
         fi
-
-        # Check for rate limit (403 status with rate limit message)
-        if echo "$api_response" | head -20 | grep -q "^HTTP.*403"; then
-            if echo "$api_response" | grep -qi "rate limit"; then
-                rate_limited=true
-                break
-            fi
+        if [[ -z "$api_response" ]]; then
+            network_failed=true
+            break
         fi
-
-        local latest_version=""
-        if echo "$api_response" | head -1 | grep -q " 200 "; then
+        if echo "$api_response" | head -1 | grep -q " 200"; then
             latest_version=$(echo "$api_response" | tr -d '\r' | sed '1,/^$/d' | jq -r '.tag_name // empty' 2>/dev/null | \
                 grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | \
                 sed 's/^v//')
         fi
 
         # Fall back to /tags for repos without GitHub Releases (e.g. RevenueCat).
-        # Use per_page=100 so semver-named latest is more likely to be in-window.
+        # 100 per page makes it more likely the latest semver tag is in the window.
         if [[ -z "$latest_version" ]]; then
-            if [[ -n "$auth_header" ]]; then
-                api_response=$(curl -s -i -m 5 -H "$auth_header" "https://api.github.com/repos/$github_path/tags?per_page=100" 2>/dev/null)
-            else
-                api_response=$(curl -s -i -m 5 "https://api.github.com/repos/$github_path/tags?per_page=100" 2>/dev/null)
+            api_response=$(github_get "https://api.github.com/repos/$github_path/tags?per_page=100")
+            if reset=$(github_rate_limit_reset "$api_response"); then
+                echo "$reset" > "$backoff_file"
+                network_failed=true
+                break
             fi
-
-            if echo "$api_response" | head -20 | grep -q "^HTTP.*403"; then
-                if echo "$api_response" | grep -qi "rate limit"; then
-                    rate_limited=true
-                    break
-                fi
+            if [[ -z "$api_response" ]]; then
+                network_failed=true
+                break
             fi
-
             latest_version=$(echo "$api_response" | tr -d '\r' | sed '1,/^$/d' | jq -r '.[].name' 2>/dev/null | \
                 grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | \
                 sed 's/^v//' | \
@@ -735,56 +488,27 @@ check_spm_updates() {
                 head -1)
         fi
 
-        [[ -z "$latest_version" ]] && continue
+        [[ -z "$latest_version" || "$current_version" == "$latest_version" ]] && continue
 
-        # Compare versions (simple semantic version comparison)
-        local current_clean=$(echo "$current_version" | sed 's/^v//')
-        local latest_clean="$latest_version"
+        local current_num=$(echo "$current_version" | awk -F. '{printf "%d%03d%03d", $1, $2, $3}' 2>/dev/null)
+        local latest_num=$(echo "$latest_version" | awk -F. '{printf "%d%03d%03d", $1, $2, $3}' 2>/dev/null)
 
-        # Skip if versions are the same
-        [[ "$current_clean" == "$latest_clean" ]] && continue
-
-        # Simple version comparison - convert to comparable numbers
-        local current_num=$(echo "$current_clean" | awk -F. '{printf "%d%03d%03d", $1, $2, $3}' 2>/dev/null)
-        local latest_num=$(echo "$latest_clean" | awk -F. '{printf "%d%03d%03d", $1, $2, $3}' 2>/dev/null)
-
-        # Use 10# prefix to force decimal interpretation (avoid octal with leading zeros)
+        # 10# forces base 10, since the zero padding would otherwise read as octal
         if [[ -n "$current_num" && -n "$latest_num" && "10#$latest_num" -gt "10#$current_num" ]]; then
-            if [[ -n "$updates_found" ]]; then
-                updates_found+="\n"
-            fi
-            updates_found+="  $package_name: $current_clean → $latest_clean ($repo_url)"
-            ((update_count++))
+            [[ -n "$updates_found" ]] && updates_found+="\n"
+            updates_found+="  $package_name: $current_version → $latest_version ($repo_url)"
         fi
-    done <<< "$smp_packages"
+    done <<< "$spm_packages"
 
-    # If rate limited, use cached data instead of overwriting cache
-    if [[ "$rate_limited" == true ]]; then
-        # Show cached results with rate limit indicator
-        if [[ -f "$cache_file" ]]; then
-            local cached_updates=$(tail -n +3 "$cache_file" 2>/dev/null)
-            if [[ -n "$cached_updates" ]]; then
-                local cache_timestamp=$(head -1 "$cache_file" 2>/dev/null)
-                local time_diff=$((current_time - cache_timestamp))
-                # Use absolute value to avoid negative times
-                [[ $time_diff -lt 0 ]] && time_diff=$((-time_diff))
-                local last_checked=""
-
-                if [[ $time_diff -lt 3600 ]]; then
-                    last_checked=" (cached $((time_diff / 60))m ago, rate limited)"
-                elif [[ $time_diff -lt 86400 ]]; then
-                    last_checked=" (cached $((time_diff / 3600))h ago, rate limited)"
-                else
-                    last_checked=" (cached $((time_diff / 86400))d ago, rate limited)"
-                fi
-
-                printf "\n%b\033[90m%s\033[0m" "$cached_updates" "$last_checked"
-            fi
-        fi
+    # Keep the last good result instead of caching a partial or empty check
+    if [[ "$network_failed" == true ]]; then
+        # Offline: wait 5 minutes before trying again. A rate limit already wrote its reset time.
+        [[ -z "$reset" ]] && echo $((current_time + 300)) > "$backoff_file"
+        [[ -n "$cached_updates" && -n "$cache_timestamp" ]] && printf "\n%b\033[90m (cached %s ago, offline or rate limited)\033[0m" "$cached_updates" "$(format_age $((current_time - cache_timestamp)))"
         return
     fi
 
-    # Cache the results (only if not rate limited)
+    rm -f "$backoff_file"
     {
         echo "$current_time"
         echo "$project_mod_time"
@@ -792,43 +516,26 @@ check_spm_updates() {
             printf "\033[33mSPM Updates Available:\033[0m\n"
             echo -e "$updates_found"
         fi
-    } > "$cache_file"
+    } | write_cache "$cache_file"
 
-    # Output updates if any found
-    if [[ -n "$updates_found" ]]; then
-        printf "\n\033[33mSPM Updates Available:\033[0m\n%b" "$updates_found"
-    else
-        # If no updates found, show cached results if available
-        if [[ -f "$cache_file" ]]; then
-            local cached_updates=$(tail -n +3 "$cache_file" 2>/dev/null)
-            if [[ -n "$cached_updates" ]]; then
-                local cache_timestamp=$(head -1 "$cache_file" 2>/dev/null)
-                local time_diff=$((current_time - cache_timestamp))
-                # Use absolute value to avoid negative times
-                [[ $time_diff -lt 0 ]] && time_diff=$((-time_diff))
-                local last_checked=""
-
-                if [[ $time_diff -lt 3600 ]]; then
-                    last_checked=" (checked $((time_diff / 60))m ago)"
-                elif [[ $time_diff -lt 86400 ]]; then
-                    last_checked=" (checked $((time_diff / 3600))h ago)"
-                else
-                    last_checked=" (checked $((time_diff / 86400))d ago)"
-                fi
-
-                printf "\n%b\033[90m%s\033[0m" "$cached_updates" "$last_checked"
-            fi
-        fi
-    fi
+    [[ -n "$updates_found" ]] && printf "\n\033[33mSPM Updates Available:\033[0m\n%b" "$updates_found"
 }
 
-# Build short path from last 2 directory components
-short_path=$(echo "$current_dir" | awk -F'/' '{print $(NF-1)"/"$NF}')
-if [[ "$current_dir" == "$HOME"* ]]; then
-    short_path="~/$short_path"
+# The last two path components, with ~ for the home directory
+if [[ "$current_dir" == "$HOME" ]]; then
+    short_path="~"
+elif [[ "$current_dir" == "$HOME/"* ]]; then
+    relative_dir="${current_dir#"$HOME"/}"
+    if [[ "$relative_dir" == */* ]]; then
+        parent_dir="${relative_dir%/*}"
+        relative_dir="${parent_dir##*/}/${current_dir##*/}"
+    fi
+    short_path="~/$relative_dir"
+else
+    parent_dir="${current_dir%/*}"
+    short_path="${parent_dir##*/}/${current_dir##*/}"
 fi
 
-# Format and output the status line
 printf "%s | ⎇ %s | %s | v%s%s%s" \
     "$short_path" \
     "$git_branch" \
@@ -837,8 +544,6 @@ printf "%s | ⎇ %s | %s | v%s%s%s" \
     "$(get_speed_test)" \
     "$(get_weather)"
 
-# Display context usage progress bar
 get_context_progress_bar "$context_used_percentage"
 
-# Check and display SPM updates on separate line
 check_spm_updates

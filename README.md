@@ -31,7 +31,7 @@ SPM Updates Available:
    ```bash
    brew install jq
    ```
-   `speedtest-cli` is optional and installs itself on first run.
+   `speedtest-cli` is optional. On first run the script installs it with `pip3 install --user`, or Homebrew if that fails.
 
 4. Optional: add the `/speedtest` skill:
    ```bash
@@ -62,9 +62,9 @@ chmod 600 ~/.config/github/token
 
 | Segment | Source | Refresh |
 |---------|--------|---------|
-| Speed | `speedtest-cli`, run in the background | Every 60 minutes, or when the Wi-Fi network or interface changes |
+| Speed | `speedtest-cli`, run in the background | Every 60 minutes, or when the network changes |
 | Weather | [Open-Meteo](https://open-meteo.com/) (no key needed) | Every 20 minutes, or when the location changes |
-| SPM updates | GitHub Releases, falling back to tags | Every 4 hours, or when the project file changes |
+| SPM updates | GitHub Releases, falling back to tags | Every 4 hours per project, or when the project file changes. Backs off while offline or rate limited |
 | Context bar | Claude Code's `context_window.used_percentage` | Live. Turns red and shows the percentage at 64% |
 
 Run a fresh speed test with `/speedtest`, or from a terminal:
@@ -73,9 +73,13 @@ Run a fresh speed test with `/speedtest`, or from a terminal:
 bash ~/.claude/statusline.sh force-speedtest
 ```
 
+Caches live in `~/.cache/claude-statusline`.
+
+SPM checks read the version requirement in `project.pbxproj`, so a package shows as outdated until its minimum version is raised to the latest release.
+
 ## Requirements
 
-- macOS (uses `airport`, `networksetup`, and BSD `stat`)
+- macOS (uses `route`, `arp`, and BSD `stat`)
 - `bash`, `curl`, `jq`
 - Python 3 for `speedtest-cli` (optional)
 
