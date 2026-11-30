@@ -3,11 +3,23 @@
 # Python user bin path (where pip installs user packages)
 PYTHON_USER_BIN="$HOME/Library/Python/3.9/bin"
 
-# Helper function to find speedtest-cli
+# Helper function to find a working speedtest command.
+# Prefer invoking the module directly via a Python that can actually import it,
+# so a stale `#!/usr/bin/env python3` shebang can't pick a Python missing the
+# module (which silently fails and leaves the status line stuck on --Mbps).
 find_speedtest_cli() {
-    if command -v speedtest-cli >/dev/null 2>&1; then
+    local py
+    for py in /usr/bin/python3 python3 /opt/homebrew/bin/python3; do
+        if command -v "$py" >/dev/null 2>&1 && "$py" -c "import speedtest" >/dev/null 2>&1; then
+            echo "$py -m speedtest"
+            return
+        fi
+    done
+
+    # Fall back to a launcher stub only if it actually runs
+    if command -v speedtest-cli >/dev/null 2>&1 && speedtest-cli --version >/dev/null 2>&1; then
         echo "speedtest-cli"
-    elif [[ -x "$PYTHON_USER_BIN/speedtest-cli" ]]; then
+    elif [[ -x "$PYTHON_USER_BIN/speedtest-cli" ]] && "$PYTHON_USER_BIN/speedtest-cli" --version >/dev/null 2>&1; then
         echo "$PYTHON_USER_BIN/speedtest-cli"
     else
         echo ""
@@ -36,7 +48,7 @@ if [[ "$1" == "force-speedtest" ]]; then
 
         if command -v pip3 >/dev/null 2>&1; then
             echo "Installing via pip3..."
-            pip3 install speedtest-cli
+            pip3 install speedtest-cli || pip3 install --break-system-packages speedtest-cli
         elif command -v brew >/dev/null 2>&1; then
             echo "Installing via brew..."
             brew install speedtest-cli
@@ -291,7 +303,7 @@ get_speed_test() {
             # Run installation in background to not block status line
             (
                 touch "$lock_file"
-                pip3 install speedtest-cli >/dev/null 2>&1
+                pip3 install speedtest-cli >/dev/null 2>&1 || pip3 install --break-system-packages speedtest-cli >/dev/null 2>&1
                 rm -f "$lock_file"
             ) &
         elif command -v brew >/dev/null 2>&1; then
@@ -411,12 +423,12 @@ get_weather() {
     local use_cache=false
     
     # CUSTOMIZE: Set your location coordinates and timezone
-    # Default: San Francisco (Anthropic HQ) - Update these for your location
     # Find coordinates at: https://www.latlong.net/
+    # Default: San Francisco (Anthropic HQ) - Update these for your location
     local latitude="37.790024"
     local longitude="-122.400833"
     local timezone="America/Los_Angeles"
-    
+
     # Create location identifier for cache invalidation
     local location_id="${latitude},${longitude}"
 
@@ -676,12 +688,13 @@ check_spm_updates() {
         local github_path=$(echo "$repo_url" | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||')
         [[ ! "$github_path" =~ ^[^/]+/[^/]+$ ]] && continue
 
-        # Get latest version from GitHub tags API (matches how SPM resolves versions)
+        # Try GitHub Releases first; /tags is sorted lexicographically by GitHub,
+        # so for repos with v8/v9/v10+ tags the first page can omit the actual latest.
         local api_response
         if [[ -n "$auth_header" ]]; then
-            api_response=$(curl -s -i -m 5 -H "$auth_header" "https://api.github.com/repos/$github_path/tags?per_page=10" 2>/dev/null)
+            api_response=$(curl -s -i -m 5 -H "$auth_header" "https://api.github.com/repos/$github_path/releases/latest" 2>/dev/null)
         else
-            api_response=$(curl -s -i -m 5 "https://api.github.com/repos/$github_path/tags?per_page=10" 2>/dev/null)
+            api_response=$(curl -s -i -m 5 "https://api.github.com/repos/$github_path/releases/latest" 2>/dev/null)
         fi
 
         # Check for rate limit (403 status with rate limit message)
@@ -692,13 +705,35 @@ check_spm_updates() {
             fi
         fi
 
-        # Extract semver tags only (filter out non-semver like "playgrounds-test-*")
-        # Match patterns like "5.51.1", "v5.51.1", "1.2.3", etc.
-        local latest_version=$(echo "$api_response" | tr -d '\r' | sed '1,/^$/d' | jq -r '.[].name' 2>/dev/null | \
-            grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | \
-            sed 's/^v//' | \
-            sort -t. -k1,1nr -k2,2nr -k3,3nr | \
-            head -1)
+        local latest_version=""
+        if echo "$api_response" | head -1 | grep -q " 200 "; then
+            latest_version=$(echo "$api_response" | tr -d '\r' | sed '1,/^$/d' | jq -r '.tag_name // empty' 2>/dev/null | \
+                grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | \
+                sed 's/^v//')
+        fi
+
+        # Fall back to /tags for repos without GitHub Releases (e.g. RevenueCat).
+        # Use per_page=100 so semver-named latest is more likely to be in-window.
+        if [[ -z "$latest_version" ]]; then
+            if [[ -n "$auth_header" ]]; then
+                api_response=$(curl -s -i -m 5 -H "$auth_header" "https://api.github.com/repos/$github_path/tags?per_page=100" 2>/dev/null)
+            else
+                api_response=$(curl -s -i -m 5 "https://api.github.com/repos/$github_path/tags?per_page=100" 2>/dev/null)
+            fi
+
+            if echo "$api_response" | head -20 | grep -q "^HTTP.*403"; then
+                if echo "$api_response" | grep -qi "rate limit"; then
+                    rate_limited=true
+                    break
+                fi
+            fi
+
+            latest_version=$(echo "$api_response" | tr -d '\r' | sed '1,/^$/d' | jq -r '.[].name' 2>/dev/null | \
+                grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | \
+                sed 's/^v//' | \
+                sort -t. -k1,1nr -k2,2nr -k3,3nr | \
+                head -1)
+        fi
 
         [[ -z "$latest_version" ]] && continue
 
