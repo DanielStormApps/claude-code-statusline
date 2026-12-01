@@ -547,3 +547,6 @@ printf "%s | ⎇ %s | %s | v%s%s%s" \
 get_context_progress_bar "$context_used_percentage"
 
 check_spm_updates
+
+# A trailing `[[ ]] && printf` that skips leaves status 1, which hides the statusline
+exit 0
